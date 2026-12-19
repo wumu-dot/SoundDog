@@ -27,6 +27,9 @@
 #include <math.h>
 #include <stdio.h>
 #include "mpu6050.h"
+#include "pin_config.h"      /* MPU_I2C_SCL_PIN / MPU_I2C_SDA_PIN 等引脚宏的唯一来源
+                              * （与 BSP/oled_drv.c 同一做法；2026-12-14 补 include，
+                              *  总线恢复函数需要按宏操作 SCL/SDA） */
 
 /* ---------------- 寄存器 ---------------- */
 #define REG_SMPLRT_DIV      0x19u
@@ -90,13 +93,104 @@ static void mpu_gpio_i2c2_init(void)
     g.Pin       = GPIO_PIN_1;
     g.Mode      = GPIO_MODE_AF_OD;          /* I2C 必须开漏 */
     g.Pull      = GPIO_PULLUP;
-    g.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+    /* 🔴 2026-12-14 修正：此处原为 GPIO_SPEED_FREQ_VERY_HIGH（100 MHz 摆率）。
+     * 依据 CubeMX 对 I2C1（OLED，已在跑）生成的是 GPIO_SPEED_FREQ_HIGH；
+     * 400 kHz 开漏总线 + 杜邦线用 VERY_HIGH 会产生振铃/过冲，造成"平时能通、
+     * 受扰动即失联"的边际通信。现对齐权威生成配置。 */
+    g.Speed     = GPIO_SPEED_FREQ_HIGH;
     g.Alternate = GPIO_AF4_I2C2;
     HAL_GPIO_Init(GPIOF, &g);
 
     /* PF0 —— I2C2_SDA */
     g.Pin       = GPIO_PIN_0;
     HAL_GPIO_Init(GPIOF, &g);
+}
+
+/* ================================================================
+ * 总线恢复（stuck-bus recovery）—— 2026-12-16 按 Stack 权威做法重写
+ *
+ * 为什么需要：
+ *   源① HAL 源码：SDA 被从机拉住时，HAL_I2C_IsDeviceReady 的
+ *        I2C_WaitOnFlagUntilTimeout(I2C_FLAG_BUSY, SET, ...) 永不通过 ⇒ 一直返回 HAL_BUSY。
+ *   源② StackOverflow #51504229（STM32 I2C BUSY 恢复）：
+ *        「provide between 8 and 12 clocks ... after every clock you need to check
+ *          if the SDA line has been released ... After this is good to reset the I2C
+ *          peripheral.」
+ *        ⇒ 逐拍复查 SDA、8~12 拍、恢复后**复位外设**（原版盲打 9 拍、不复位 → 仍 BUSY）。
+ *   源③ StackOverflow #63881749（ST 勘误工作区）：
+ *        恢复后加 `__HAL_RCC_I2C2_FORCE_RESET() / ..._RELEASE_RESET()` 强制复位外设
+ *        （清残留 BUSY 标志）。
+ *   源④ Arduino StackExchange #46680（STOP 标准写法）：
+ *        「take CLK low, then take SDA low, then take CLK high, and finally allow
+ *          SDA to transition low->high while CLK is high.」
+ *
+ * 做法：先关 I2C 外设，把两脚当开漏 GPIO；SDA 为低时逐拍打时钟（≤12），
+ *       每拍后读 SDA，释放即停；再按标准序列发 STOP；最后强制复位 I2C2 外设。
+ * 调用时机：每次 HAL_I2C_Init 之前（此时 State 已由 DeInit 打回 RESET）。
+ * ================================================================ */
+static void mpu_i2c2_bus_recover(void)
+{
+    GPIO_InitTypeDef g = {0};
+    uint8_t i;
+
+    if (s_hi2c2.Instance == NULL) {
+        return;
+    }
+    __HAL_I2C_DISABLE(&s_hi2c2);            /* 交出引脚控制权 */
+
+    g.Mode  = GPIO_MODE_OUTPUT_OD;          /* 开漏：只拉低，不硬推高 */
+    g.Pull  = GPIO_PULLUP;
+    g.Speed = GPIO_SPEED_FREQ_HIGH;
+
+    g.Pin = MPU_I2C_SCL_PIN;
+    HAL_GPIO_Init(MPU_I2C_SCL_PORT, &g);
+    g.Pin = MPU_I2C_SDA_PIN;
+    HAL_GPIO_Init(MPU_I2C_SDA_PORT, &g);
+
+    /* 两线先都放高（开漏 + 上拉 ⇒ 实际高电平） */
+    HAL_GPIO_WritePin(MPU_I2C_SDA_PORT, MPU_I2C_SDA_PIN, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(MPU_I2C_SCL_PORT, MPU_I2C_SCL_PIN, GPIO_PIN_SET);
+    vTaskDelay(pdMS_TO_TICKS(1));
+
+    if (HAL_GPIO_ReadPin(MPU_I2C_SDA_PORT, MPU_I2C_SDA_PIN) == GPIO_PIN_RESET) {
+        uint8_t released = 0u;
+        printf("[MPU] bus STUCK (SDA low) -> recover: up to 12 clocks, check SDA each\r\n");
+
+        /* 逐拍打时钟，每拍后检查 SDA 是否被从机释放（SO #51504229） */
+        for (i = 0u; i < 12u; i++) {
+            HAL_GPIO_WritePin(MPU_I2C_SCL_PORT, MPU_I2C_SCL_PIN, GPIO_PIN_RESET);
+            vTaskDelay(pdMS_TO_TICKS(1));
+            HAL_GPIO_WritePin(MPU_I2C_SCL_PORT, MPU_I2C_SCL_PIN, GPIO_PIN_SET);
+            vTaskDelay(pdMS_TO_TICKS(1));
+            if (HAL_GPIO_ReadPin(MPU_I2C_SDA_PORT, MPU_I2C_SDA_PIN) == GPIO_PIN_SET) {
+                released = 1u;
+                printf("[MPU] SDA released after %u clock(s)\r\n", (unsigned)(i + 1u));
+                break;
+            }
+        }
+        if (released == 0u) {
+            printf("[MPU] SDA still low after 12 clocks (slave not releasing)\r\n");
+        }
+
+        /* 标准 STOP：SCL低 → SDA低 → SCL高 → SDA高（Arduino SE #46680） */
+        HAL_GPIO_WritePin(MPU_I2C_SCL_PORT, MPU_I2C_SCL_PIN, GPIO_PIN_RESET);
+        vTaskDelay(pdMS_TO_TICKS(1));
+        HAL_GPIO_WritePin(MPU_I2C_SDA_PORT, MPU_I2C_SDA_PIN, GPIO_PIN_RESET);
+        vTaskDelay(pdMS_TO_TICKS(1));
+        HAL_GPIO_WritePin(MPU_I2C_SCL_PORT, MPU_I2C_SCL_PIN, GPIO_PIN_SET);
+        vTaskDelay(pdMS_TO_TICKS(1));
+        HAL_GPIO_WritePin(MPU_I2C_SDA_PORT, MPU_I2C_SDA_PIN, GPIO_PIN_SET);
+        vTaskDelay(pdMS_TO_TICKS(1));
+        printf("[MPU] bus recovery STOP sent (SDA=%u)\r\n",
+               (unsigned)HAL_GPIO_ReadPin(MPU_I2C_SDA_PORT, MPU_I2C_SDA_PIN));
+    }
+
+    /* 强制复位 I2C2 外设：清残留 BUSY 标志（SO #63881749 / ST 勘误工作区）。
+     * 少了这一步，即使 SDA 已释放，BUSY 标志残留也会让 IsDeviceReady 恒返 HAL_BUSY。 */
+    __HAL_RCC_I2C2_FORCE_RESET();
+    vTaskDelay(pdMS_TO_TICKS(2));
+    __HAL_RCC_I2C2_RELEASE_RESET();
+    vTaskDelay(pdMS_TO_TICKS(2));
 }
 
 /* ---------------- 基本读写 ---------------- */
@@ -124,10 +218,19 @@ int mpu6050_init(void)
 
     s_present = 0u;
 
-    mpu_gpio_i2c2_init();
+    /* ① 先把句柄打回 RESET。
+     *    源①：HAL_I2C_Init() 仅在 hi2c->State == HAL_I2C_STATE_RESET 时才真正配置外设；
+     *    首次初始化后 State=READY ⇒ 后续重试直接跳过配置块，等于空操作。
+     *    ⇒ 必须 DeInit 才能让下一次 Init 真正生效。 */
+    if (s_hi2c2.Instance != NULL) {
+        (void)HAL_I2C_DeInit(&s_hi2c2);
+    }
 
     s_hi2c2.Instance             = I2C2;
-    s_hi2c2.Init.ClockSpeed      = 400000u;              /* MPU6050 支持 400 kHz */
+    /* 时钟速率：400 kHz（B1 实验已于 2026-12-16 16:4x 否定 100 kHz：180 s 内
+     * bus STUCK ×8 / VIB 0 行 / calibrate n=87，明显更差 ⇒ 退回 400 kHz）。
+     * 依据：PS-MPU-6000A 支持 400 kHz；B1 见验证清单 B1。 */
+    s_hi2c2.Init.ClockSpeed      = 400000u;
     s_hi2c2.Init.DutyCycle       = I2C_DUTYCYCLE_2;
     s_hi2c2.Init.OwnAddress1     = 0u;
     s_hi2c2.Init.AddressingMode  = I2C_ADDRESSINGMODE_7BIT;
@@ -136,15 +239,27 @@ int mpu6050_init(void)
     s_hi2c2.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
     s_hi2c2.Init.NoStretchMode   = I2C_NOSTRETCH_DISABLE;
 
+    /* ② 引脚/时钟 + 总线恢复 + 恢复复用，三步顺序不能颠倒：
+     *    先开时钟（否则访问 I2C2 寄存器无时钟）、再打拍（引脚要临时变 GPIO）、
+     *    最后配回复用（HAL_I2C_Init 需要 AF 已就位）。 */
+    mpu_gpio_i2c2_init();
+    mpu_i2c2_bus_recover();
+    mpu_gpio_i2c2_init();
+
     st = HAL_I2C_Init(&s_hi2c2);
     if (st != HAL_OK) {
         printf("[MPU] I2C2 init fail st=%d\r\n", (int)st);
         return -1;
     }
 
-    /* ① 探测：地址是否有 ACK */
-    if (HAL_I2C_IsDeviceReady(&s_hi2c2, MPU_ADDR8, 3u, MPU_TMO_MS) != HAL_OK) {
-        printf("[MPU] no ACK at 0x%02X (接线/供电/AD0?)\r\n", (unsigned)MPU6050_ADDR);
+    /* ③ 探测：区分三种失败原因，不再一律报 "no ACK"（源①：返回值语义不同） */
+    st = HAL_I2C_IsDeviceReady(&s_hi2c2, MPU_ADDR8, 3u, MPU_TMO_MS);
+    if (st != HAL_OK) {
+        const char *why = (st == HAL_BUSY)    ? "BUSY(总线被拉死)" :
+                          (st == HAL_TIMEOUT) ? "TIMEOUT(器件不应答)" :
+                                                "ERROR(无 ADDR)";
+        printf("[MPU] probe fail st=%d %s @0x%02X\r\n",
+               (int)st, why, (unsigned)MPU6050_ADDR);
         return -1;
     }
 
@@ -249,13 +364,26 @@ static void mpu_calibrate(void)
     }
 
     /* 自检（FEAT-A7-08 S3）：静止时合成重力应为 1 g = 4096 LSB（±8 g 档）。
-     * 偏离过大 ⇒ 标定期间有振动/倾斜，或量程配置不对 ⇒ 基线不可用，必须重标。 */
+     * 偏离过大 ⇒ 标定期间有振动/倾斜，或量程配置不对 ⇒ 基线不可用，必须重标。
+     *
+     * 🔴 2026-12-14 修正：原用 %.1f / %.0f 打印，但本工程链接 -specs=nano.specs
+     *    且**未加 -u _printf_float** ⇒ newlib-nano 的 %f 输出空串，日志变成
+     *    `zero=(,,) LSB |g|= OUT-OF-RANGE`，把成功的标定显示成失败（假报警）。
+     *    按项目既有约定（见 App/main.c:163「整数化打印，nano.specs 无 %f」）
+     *    改为整数打印；零偏以整数 LSB 表示，精度足够（1 LSB = 0.244 mg）。
+     *    ⛔ 不采用加 -u _printf_float：会增大 flash 且浮点 printf 栈需求大，
+     *       本任务栈仅 1024 B，有溢出风险。 */
     {
         float mag = sqrtf(s_zero[0] * s_zero[0] + s_zero[1] * s_zero[1] + s_zero[2] * s_zero[2]);
         float lo = 4096.0f * 0.90f;
         float hi = 4096.0f * 1.10f;
-        printf("[MPU] calibrate done n=%u zero=(%.1f,%.1f,%.1f) LSB |g|=%.0f %s\r\n",
-               (unsigned)n, s_zero[0], s_zero[1], s_zero[2], mag,
+        /* 四舍五入到整数 LSB（对负数同样正确） */
+        int z0 = (int)(s_zero[0] + (s_zero[0] >= 0.0f ? 0.5f : -0.5f));
+        int z1 = (int)(s_zero[1] + (s_zero[1] >= 0.0f ? 0.5f : -0.5f));
+        int z2 = (int)(s_zero[2] + (s_zero[2] >= 0.0f ? 0.5f : -0.5f));
+        int g  = (int)(mag + 0.5f);
+        printf("[MPU] calibrate done n=%u zero=(%d,%d,%d) LSB |g|=%d %s\r\n",
+               (unsigned)n, z0, z1, z2, g,
                (mag >= lo && mag <= hi) ? "OK" : "OUT-OF-RANGE(expect 4096+-10%)");
     }
 }

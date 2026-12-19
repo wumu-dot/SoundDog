@@ -55,11 +55,15 @@
 #define BUZZER_PORT         GPIOE
 
 /* ================================================================
- * I2C1 — OLED SSD1306 + SHT30 温湿度 (预留，待 CubeMX 配置)
+ * I2C1 — OLED SSD1306（本总线上只有它）
  *
- * OLED (0x3C) 和 SHT30 (0x44) 可共用一条 I2C1 总线。
- * 如要复用 pointer-desk 已有面包板接线，SHT30 也可走 I2C2:
- *   I2C2_SCL = PF1, I2C2_SDA = PF0
+ * ⚠️ 2026-12-14 勘误（审查官）—— 本段以下两句旧注释**已被实现推翻，勿再引用**：
+ *   ① 旧写「OLED(0x3C) 和 SHT30(0x44) 可共用一条 I2C1 总线」→ **不成立**。
+ *      SHT30 实际走 **I2C3：PA8 = SCL / PC9 = SDA**（见 BSP/sht30.c:15-16）。
+ *      ⇒ 接线时 SHT30 不要往 PB6/PB7 上接，否则永远读不到（s_present=0）。
+ *   ② 旧写「SHT30 也可走 I2C2：SCL=PF1, SDA=PF0」→ **该总线已分配给 MPU6050**
+ *      （见本文件下方 I2C2 段与 BSP/mpu6050.c:3-10），不可再占用。
+ *   ⇒ 三条 I2C 现已各自独立：I2C1=OLED(0x3C) ｜ I2C2=MPU6050(0x68) ｜ I2C3=SHT30(0x44)
  * ================================================================ */
 #define OLED_I2C            I2C1
 #define OLED_I2C_SCL_PIN    GPIO_PIN_6
