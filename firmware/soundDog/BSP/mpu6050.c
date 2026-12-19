@@ -429,7 +429,10 @@ void mpu6050_task(void *argument)
         bad = 0u;
 
         for (uint16_t i = 0u; i < WIN_SAMPLES; i++) {
-            if (mpu_read_regs(REG_ACCEL_XOUT_H, buf, 6u) == 0) {
+            /* D4（2026-12-20）：单次读失败先重试 1 次再判失败——把偶发单点 NACK/超时
+             * 造成的“部分窗”救回来（代价：真卡死时每次失败多花一个超时 ~20 ms）。 */
+            if ((mpu_read_regs(REG_ACCEL_XOUT_H, buf, 6u) == 0) ||
+                (mpu_read_regs(REG_ACCEL_XOUT_H, buf, 6u) == 0)) {
                 int16_t r0 = (int16_t)(((uint16_t)buf[0] << 8) | buf[1]);
                 int16_t r1 = (int16_t)(((uint16_t)buf[2] << 8) | buf[3]);
                 int16_t r2 = (int16_t)(((uint16_t)buf[4] << 8) | buf[5]);
@@ -453,9 +456,10 @@ void mpu6050_task(void *argument)
                 n++;
                 bad = 0u;
             } else {
-                /* D2（2026-12-20）：连续读失败 >= 20 → 立刻放弃本窗并走 window lost 重探，
-                 * 不再跑满 500 次 × 20 ms 超时（~10 s）。 */
-                if (++bad >= 20u) {
+                /* D2（2026-12-20）：连续读失败 → 立刻放弃本窗并走 window lost 重探，
+                 * 不再跑满 500 次 × 20 ms 超时（~10 s）。
+                 * D3（2026-12-20）：阈值 20 → 10（失败窗再短一半）。 */
+                if (++bad >= 10u) {
                     printf("[MPU] %u consecutive read fails -> window lost (early)\r\n",
                            (unsigned)bad);
                     break;
