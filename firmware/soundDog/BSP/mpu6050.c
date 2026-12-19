@@ -74,6 +74,7 @@
 /* ---------------- 状态 ---------------- */
 static I2C_HandleTypeDef s_hi2c2;
 static uint8_t  s_present = 0u;
+static uint8_t  s_zero_valid = 0u;   /* D1（2026-12-19）：s_zero 是否已标定过。 */
 static float    s_zero[3] = {0.0f, 0.0f, 0.0f};
 
 volatile uint16_t g_vib_rms  = 0u;
@@ -356,12 +357,14 @@ static void mpu_calibrate(void)
 
     if (n == 0u) {
         s_zero[0] = s_zero[1] = s_zero[2] = 0.0f;
+        s_zero_valid = 0u;
         printf("[MPU] calibrate: no sample, zero=0\r\n");
         return;
     }
     for (uint8_t k = 0u; k < 3u; k++) {
         s_zero[k] = (float)sum[k] / (float)n;
     }
+    s_zero_valid = 1u;
 
     /* 自检（FEAT-A7-08 S3）：静止时合成重力应为 1 g = 4096 LSB（±8 g 档）。
      * 偏离过大 ⇒ 标定期间有振动/倾斜，或量程配置不对 ⇒ 基线不可用，必须重标。
@@ -409,7 +412,11 @@ void mpu6050_task(void *argument)
                 vTaskDelay(pdMS_TO_TICKS(10000u));
                 continue;
             }
-            mpu_calibrate();
+            /* D1（2026-12-19）：只有首次（无有效零偏）才做 2 s 标定；拍线重探沿用上次 s_zero，
+             * 省 2 s，尽快恢复采样。若模块被移动/换过 ⇒ 断电重启（s_zero_valid 清零）重新标定。 */
+            if (s_zero_valid == 0u) {
+                mpu_calibrate();
+            }
             last = xTaskGetTickCount();
         }
 
