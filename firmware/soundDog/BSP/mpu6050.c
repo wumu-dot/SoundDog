@@ -403,6 +403,7 @@ void mpu6050_task(void *argument)
     float    peak_lsb = 0.0f;
     uint16_t n = 0u;
     uint16_t clip = 0u;
+    uint16_t bad = 0u;      /* D2（2026-12-20）：本窗连续读失败计数（>=20 提前放弃） */
     TickType_t last = xTaskGetTickCount();
 
     for (;;) {
@@ -425,6 +426,7 @@ void mpu6050_task(void *argument)
         peak_lsb = 0.0f;
         n = 0u;
         clip = 0u;
+        bad = 0u;
 
         for (uint16_t i = 0u; i < WIN_SAMPLES; i++) {
             if (mpu_read_regs(REG_ACCEL_XOUT_H, buf, 6u) == 0) {
@@ -449,6 +451,15 @@ void mpu6050_task(void *argument)
                     peak_lsb = sqrtf(a2);
                 }
                 n++;
+                bad = 0u;
+            } else {
+                /* D2（2026-12-20）：连续读失败 >= 20 → 立刻放弃本窗并走 window lost 重探，
+                 * 不再跑满 500 次 × 20 ms 超时（~10 s）。 */
+                if (++bad >= 20u) {
+                    printf("[MPU] %u consecutive read fails -> window lost (early)\r\n",
+                           (unsigned)bad);
+                    break;
+                }
             }
             vTaskDelayUntil(&last, pdMS_TO_TICKS(SAMPLE_MS));
         }
