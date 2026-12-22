@@ -9,7 +9,7 @@
 
 ## 软件环境
 
-RTOS：FreeRTOS CMSIS-RTOS\_v2 抢占式，当前 4 个任务：defaultTask（占位）/ specTask（频谱+MFCC+判决）/ displayTask（OLED）/ mbSlave（Modbus 从站轮询）＋接收线程 mbRxRecv（FreeModbus port）
+RTOS：FreeRTOS CMSIS-RTOS\_v2 抢占式，任务清单以 `App/freertos.c` 实际为准（README 记 6 个：defaultTask / specTask / displayTask / mbSlave / wdt / sht30Task；头部 DOC-STATE `TASKS=7`）
 驱动库：STM32 HAL (CubeMX 生成)
 编译构建：Makefile + mingw32-make + arm-none-eabi-gcc（也有 CubeIDE 工程可选用）
 
