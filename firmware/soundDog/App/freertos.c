@@ -128,7 +128,7 @@ static const osThreadAttr_t sht30Task_attributes = {
 static osThreadId_t mpuTaskHandle;
 static const osThreadAttr_t mpuTask_attributes = {
   .name = "vib",
-  .stack_size = 1024,                 /* 1KB */
+  .stack_size = 2048,                 /* 2KB（FEAT-A7-09：+512 点 FFT/特征/VIBF 打印余量；原 1KB） */
   .priority = (osPriority_t) osPriorityBelowNormal,
 };
 /* USER CODE END Variables */
@@ -468,15 +468,12 @@ static void MBSlavePollTask(void *argument)
 
   if (eMBInit(MB_RTU, 0x01u, 3u, 115200UL, MB_PAR_NONE) != MB_ENOERR) {
     printf("mbSlave: eMBInit failed\r\n");
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET);   /* 诊断[临时]:ALARM灭=init失败 */
     for (;;) { osDelay(1000); }
   }
   if (eMBEnable() != MB_ENOERR) {
     printf("mbSlave: eMBEnable failed\r\n");
-    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET);   /* 诊断[临时]:ALARM灭=enable失败 */
     for (;;) { osDelay(1000); }
   }
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);       /* 诊断[临时]:ALARM亮=init成功 */
   printf("Modbus slave enabled on USART3 addr=0x01 115200-8N1\r\n");
 
   for (;;) {
@@ -556,11 +553,12 @@ static void SpecTask(void *argument)
    * 判断"扩容是否吃掉堆余量近四分之一"是否可接受（预期 2276→约1764B）。 */
   printf("FREERTOS heap free=%luB\r\n",
          (unsigned long)xPortGetFreeHeapSize());
-  printf("  stack:HWM default=%lu spec=%lu display=%lu mbSlave=%lu\r\n",
+  printf("  stack:HWM default=%lu spec=%lu display=%lu mbSlave=%lu vib=%lu\r\n",
          (unsigned long)uxTaskGetStackHighWaterMark(defaultTaskHandle),
          (unsigned long)uxTaskGetStackHighWaterMark(specTaskHandle),
          (unsigned long)uxTaskGetStackHighWaterMark(displayTaskHandle),
-         (unsigned long)uxTaskGetStackHighWaterMark(modbusSlaveTaskHandle));
+         (unsigned long)uxTaskGetStackHighWaterMark(modbusSlaveTaskHandle),
+         (unsigned long)uxTaskGetStackHighWaterMark(mpuTaskHandle));
 
   for (;;)
   {
@@ -799,6 +797,41 @@ static void SpecTask(void *argument)
       if (len > 0) {
         (void)HAL_UART_Transmit(&huart1, (uint8_t *)dmin_line,
                                 (uint16_t)len, 100u);
+      }
+    }
+
+    /* ---- FEAT-A7-09：资源水位 60 s 一次（V13/V14 长跑堆/栈余量；HWM 单位=字×4B）---- */
+    {
+      static TickType_t t_res_last = 0u;
+      TickType_t t_res_now = xTaskGetTickCount();
+      if ((t_res_now - t_res_last) >= pdMS_TO_TICKS(60000u)) {
+        t_res_last = t_res_now;
+        printf("RES,heap=%lu,vib_hwm=%lu,spec_hwm=%lu\r\n",
+               (unsigned long)xPortGetFreeHeapSize(),
+               (unsigned long)uxTaskGetStackHighWaterMark(mpuTaskHandle),
+               (unsigned long)uxTaskGetStackHighWaterMark(specTaskHandle));
+      }
+    }
+
+    /* ---- FEAT-A7-09 声振互补 P1：FUSE 行 1 Hz（只读快照，不改任何判决/寄存器）----
+     * A = 声学防抖状态（s_alarm_state，本任务维护）；V = 振动逐项阈值防抖（mpu6050.c）：
+     *   0 正常 / 1 异常 / U 未知（基线未建成，或丢窗 >3 s ⇒ 按"仅声学"处理，⛔ 不当作正常）
+     * LV：A&&V→2（互证）；任一→1（单证）；V=U 时只看 A（最多 1）。
+     * ⚠️ P1 只在串口观测：不改 debounce、不改 OLED、不动 Modbus 寄存器/云。 */
+    {
+      static TickType_t t_fuse_last = 0u;
+      TickType_t t_fuse_now = xTaskGetTickCount();
+      if ((t_fuse_now - t_fuse_last) >= pdMS_TO_TICKS(1000u)) {
+        vib_fuse_t f;
+        int a, vv, lv;
+        char vch;
+        t_fuse_last = t_fuse_now;
+        mpu6050_get_fuse(&f);
+        a  = s_alarm_state;
+        vv = (f.v == VIB_V_UNKNOWN) ? -1 : (int)f.v;
+        lv = (a && (vv == 1)) ? 2 : (((a != 0) || (vv == 1)) ? 1 : 0);
+        vch = (vv < 0) ? 'U' : (char)('0' + vv);
+        printf("FUSE,%d,%c,%d,%u\r\n", a, vch, lv, (unsigned)f.hit);
       }
     }
 
