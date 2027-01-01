@@ -51,6 +51,9 @@ static UCHAR reg_off_to_pid(USHORT off)
     case 2u: return PARAM_ID_RELEASE_CNT;
     case 3u: return PARAM_ID_WIN_LEN;
     case 4u: return PARAM_ID_WIN_ANOM;
+    case 9u: return PARAM_ID_VIB_TH;       /* A7-10 */
+    case 10u: return PARAM_ID_FUSION_MODE; /* A7-10 */
+    case 12u: return PARAM_ID_CMD;         /* A7-10（11 号 alarm_level 只读，不在本表） */
     default: return 0xFFu;   /* 不可达（越界已在外层拦截） */
   }
 }
@@ -70,6 +73,12 @@ static bool reg_is_valid(UCHAR pid, USHORT val)
       return val >= PARAM_FRAME_MIN && val <= PARAM_FRAME_MAX;
     case PARAM_ID_WIN_LEN:    /* 滑窗固定=100（位图容量耦合，拒改） */
       return val == PARAM_WIN_LEN_FIX;
+    case PARAM_ID_VIB_TH:     /* A7-10: 0=自动，1~2000 mg */
+      return val >= PARAM_VIB_TH_MIN && val <= PARAM_VIB_TH_MAX;
+    case PARAM_ID_FUSION_MODE:
+      return val >= PARAM_FUSION_MODE_MIN && val <= PARAM_FUSION_MODE_MAX;
+    case PARAM_ID_CMD:        /* A7-10: 0（无操作）或 1（重建振动基线） */
+      return (val == PARAM_CMD_NONE) || (val == PARAM_CMD_REBASE);
     default:
       return false;
   }
@@ -108,6 +117,12 @@ eMBErrorCode eMBRegHoldingCB(UCHAR *pucRegBuffer, USHORT usAddress,
     usRegHolding[6] = (USHORT)g_humi_x10;
     usRegHolding[7] = (USHORT)g_vib_rms;
     usRegHolding[8] = (USHORT)g_vib_peak;
+
+    /* ---- 0x0009..0x000C：A7-10 P2（9 读写 / 10 读写 / 11 只读 / 12 只写读回 0） ---- */
+    usRegHolding[9]  = (USHORT)mpu6050_get_vib_th();
+    usRegHolding[10] = (USHORT)mpu6050_get_fusion_mode();
+    usRegHolding[11] = (USHORT)mpu6050_get_alarm_level();
+    usRegHolding[12] = 0u;   /* cmd 只写；读回恒 0 */
 
     for (USHORT i = 0u; i < usNRegs; i++)
     {

@@ -402,6 +402,24 @@ static void mel_frame_cb(const float32_t *frame400)
  * 说明：只读 debounce 现值、改单字段后整组 set——默认值语义与 A4-03 完全一致。 */
 bool param_apply(uint8_t pid, uint16_t value)
 {
+  /* FEAT-A7-10（P2）：9/10/12 号寄存器的新参数不进 debounce，直接转 mpu6050 */
+  switch (pid) {
+    case PARAM_ID_VIB_TH:
+      if (value > PARAM_VIB_TH_MAX) { return false; }
+      mpu6050_set_vib_th(value);
+      return true;
+    case PARAM_ID_FUSION_MODE:
+      if (value < PARAM_FUSION_MODE_MIN || value > PARAM_FUSION_MODE_MAX) { return false; }
+      mpu6050_set_fusion_mode((uint8_t)value);
+      return true;
+    case PARAM_ID_CMD:
+      if ((value != PARAM_CMD_NONE) && (value != PARAM_CMD_REBASE)) { return false; }
+      if (value == PARAM_CMD_REBASE) { mpu6050_request_rebaseline(); }
+      return true;
+    default:
+      break;
+  }
+
   /* 读当前运行期值（副本，并发安全；单一数据源，float 阈值 + uint16 帧数） */
   debounce_param_t p = debounce_get_param();
 
@@ -816,8 +834,8 @@ static void SpecTask(void *argument)
     /* ---- FEAT-A7-09 声振互补 P1：FUSE 行 1 Hz（只读快照，不改任何判决/寄存器）----
      * A = 声学防抖状态（s_alarm_state，本任务维护）；V = 振动逐项阈值防抖（mpu6050.c）：
      *   0 正常 / 1 异常 / U 未知（基线未建成，或丢窗 >3 s ⇒ 按"仅声学"处理，⛔ 不当作正常）
-     * LV：A&&V→2（互证）；任一→1（单证）；V=U 时只看 A（最多 1）。
-     * ⚠️ P1 只在串口观测：不改 debounce、不改 OLED、不动 Modbus 寄存器/云。 */
+     * LV：按 fusion_mode 计算（FEAT-A7-10 P2：mode0 仅声学 A=1→2；mode1 互证；mode2 仅振动）。
+     * ⚠️ P2 起 LV 同时写 reg11 并驱动蜂鸣器（L2 响）；仍不改 debounce、不改 OLED。 */
     {
       static TickType_t t_fuse_last = 0u;
       TickType_t t_fuse_now = xTaskGetTickCount();
@@ -829,9 +847,13 @@ static void SpecTask(void *argument)
         mpu6050_get_fuse(&f);
         a  = s_alarm_state;
         vv = (f.v == VIB_V_UNKNOWN) ? -1 : (int)f.v;
-        lv = (a && (vv == 1)) ? 2 : (((a != 0) || (vv == 1)) ? 1 : 0);
+        /* FEAT-A7-10：LV 按 fusion_mode 计算（mode0 仅声学 A=1→2 / mode1 互证 / mode2 仅振动） */
+        lv = (int)mpu6050_calc_level(a, &f);
         vch = (vv < 0) ? 'U' : (char)('0' + vv);
         printf("FUSE,%d,%c,%d,%u\r\n", a, vch, lv, (unsigned)f.hit);
+        /* FEAT-A7-10：蜂鸣器仅 L2 响（有源蜂鸣器；PE6 高=响，低=停；gpio.c 已初始化为输出低） */
+        HAL_GPIO_WritePin(BUZZER_GPIO_Port, BUZZER_Pin,
+                          (lv == 2) ? GPIO_PIN_SET : GPIO_PIN_RESET);
       }
     }
 

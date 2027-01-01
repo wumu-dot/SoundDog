@@ -59,4 +59,19 @@ int mpu6050_present(void);
  */
 void mpu6050_task(void *argument);
 
+/* ---- FEAT-A7-10（P2）：寄存器 9~12 的运行期参数 / 等级 / 重标命令 ---- */
+/** 设置振动 RMS 手动阈值（mg）；0 = 自动（按基线 μ+max(3σ,1μ)）。仅影响 RMS 线，CF/K/频带仍按基线 */
+void mpu6050_set_vib_th(uint16_t mg);
+/** 读回 vib_th 设定（0=自动） */
+uint16_t mpu6050_get_vib_th(void);
+/** 融合模式：0 仅声学 / 1 声振互证 / 2 仅振动（默认 1；越界忽略） */
+void mpu6050_set_fusion_mode(uint8_t mode);
+uint8_t mpu6050_get_fusion_mode(void);
+/** 按当前 fusion_mode 计算融合等级 0/1/2，并缓存供 mpu6050_get_alarm_level() 读取；f 取自 mpu6050_get_fuse() */
+uint8_t mpu6050_calc_level(int a_state, const vib_fuse_t *f);
+/** 最近一次 mpu6050_calc_level() 的缓存值（寄存器 11） */
+uint8_t mpu6050_get_alarm_level(void);
+/** 请求重建振动基线：只置标志，由 mpu6050_task 下一窗开头执行 vib_reset()（不重置零偏） */
+void mpu6050_request_rebaseline(void);
+
 #endif /* MPU6050_H */

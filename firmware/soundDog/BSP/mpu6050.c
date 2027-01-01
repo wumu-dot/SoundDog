@@ -140,6 +140,12 @@ static uint8_t   s_v_state     = 0u;        /* 防抖后的 V：0/1 */
 static uint8_t   s_v_hit_last  = 0u;        /* 最近有效窗的 hit */
 static uint32_t  s_last_valid_ms = 0u;      /* 最近有效窗时刻（HAL tick） */
 
+/* FEAT-A7-10（P2）：寄存器 9~12 运行期参数（不写 Flash，上电回默认） */
+static uint16_t  s_vib_th_setting = 0u;     /* 0=自动（基线阈值）；>0=手动覆盖 RMS 阈（mg） */
+static uint8_t   s_fusion_mode = 1u;        /* 0 仅声学 / 1 声振互证（默认） / 2 仅振动 */
+static uint8_t   s_fuse_level = 0u;         /* 最近一次 calc_level 的 LV（reg 11） */
+static volatile uint8_t s_rebase_req = 0u;  /* cmd=1 置位，vib 任务下一窗执行 vib_reset() */
+
 /* ================================================================
  * I2C2 引脚与时钟（CubeMX 的 HAL_I2C_MspInit 不管 I2C2）
  * ================================================================ */
@@ -582,8 +588,9 @@ static void vib_baseline_add(const vib_feat_t *ft)
 static void vib_eval(const vib_feat_t *ft)
 {
     uint8_t hit = 0u;
+    const float rms_thr = (s_vib_th_setting != 0u) ? (float)s_vib_th_setting : s_thr_rms;
 
-    if (ft->f[0] > s_thr_rms) { hit |= VIB_HIT_RMS; }
+    if (ft->f[0] > rms_thr) { hit |= VIB_HIT_RMS; }
     if ((ft->f[2] > VIB_CF_ABS) && (ft->f[0] > s_thr_rms2)) { hit |= VIB_HIT_CF; }
     if (s_vib_fft_ok != 0u) {
         for (uint32_t b = 0u; b < VIB_BANDS; b++) {
@@ -622,6 +629,67 @@ void mpu6050_get_fuse(vib_fuse_t *out)
         out->miss_ms    = (age > 65000u) ? 65000u : (uint16_t)age;
     }
     taskEXIT_CRITICAL();
+}
+
+/* ---- FEAT-A7-10（P2）：vib_th / fusion_mode / alarm_level / rebaseline ---- */
+
+void mpu6050_set_vib_th(uint16_t mg)
+{
+    if (mg > 2000u) { return; }
+    s_vib_th_setting = mg;       /* 0=自动；>0=手动覆盖 RMS 阈值（仅 RMS 一条线） */
+}
+
+uint16_t mpu6050_get_vib_th(void)
+{
+    return s_vib_th_setting;
+}
+
+void mpu6050_set_fusion_mode(uint8_t mode)
+{
+    if (mode > 2u) { return; }
+    s_fusion_mode = mode;
+}
+
+uint8_t mpu6050_get_fusion_mode(void)
+{
+    return s_fusion_mode;
+}
+
+uint8_t mpu6050_calc_level(int a_state, const vib_fuse_t *f)
+{
+    int vv;
+    uint8_t lv;
+
+    if (f == NULL) { return 0u; }
+    vv = (f->v == VIB_V_UNKNOWN) ? -1 : (int)f->v;
+
+    if (s_fusion_mode == 0u) {                 /* 仅声学：对照旧系统（A=1 → LV=2） */
+        lv = (a_state != 0) ? 2u : 0u;
+    } else if (s_fusion_mode == 2u) {          /* 仅振动：V=1 → LV=2 */
+        lv = (vv == 1) ? 2u : 0u;
+    } else {                                   /* 声振互证（默认） */
+        if (vv < 0) {
+            lv = (a_state != 0) ? 1u : 0u;     /* V=U：按仅声学，最多 L1 */
+        } else if ((a_state != 0) && (vv == 1)) {
+            lv = 2u;
+        } else if ((a_state != 0) || (vv == 1)) {
+            lv = 1u;
+        } else {
+            lv = 0u;
+        }
+    }
+    s_fuse_level = lv;
+    return lv;
+}
+
+uint8_t mpu6050_get_alarm_level(void)
+{
+    return s_fuse_level;
+}
+
+void mpu6050_request_rebaseline(void)
+{
+    s_rebase_req = 1u;
 }
 
 /* ================================================================
@@ -699,6 +767,12 @@ void mpu6050_task(void *argument)
     TickType_t last = xTaskGetTickCount();
 
     for (;;) {
+        /* FEAT-A7-10：cmd=1 请求重建振动基线（只清基线/阈值/防抖，不动零偏 s_zero） */
+        if (s_rebase_req != 0u) {
+            s_rebase_req = 0u;
+            vib_reset();
+            printf("[MPU] rebaseline requested -> vib_reset\r\n");
+        }
         /* 器件不在：每 10 s 重试一次，支持后接线 */
         if (s_present == 0u) {
             if (mpu6050_init() != 0) {

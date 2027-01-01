@@ -25,8 +25,10 @@ extern "C" {
 
 /* 保持寄存器数量（与下面映射表并列，禁止自造）
  * 2026-10-24 由 5 扩到 9：新增 4 个【只读】遥测量。
+ * 2027-01-02 由 9 扩到 13（FEAT-A7-10 / A7-10 P2）：
+ *   9 vib_th(读写,0=自动) 10 fusion_mode(读写) 11 alarm_level(只读) 12 cmd(只写,读回0)
  * ⚠️ 必须与网关侧 MASTER_PARAM_CNT 同步修改，否则整轮读越界。 */
-#define MODBUS_REG_HOLDING_NUM   9u
+#define MODBUS_REG_HOLDING_NUM   13u
 
 #ifdef __cplusplus
 }

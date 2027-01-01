@@ -40,6 +40,9 @@ extern "C" {
 #define PARAM_ID_RELEASE_CNT 0x03u  /* 解除：连续正常帧 → 解除 */
 #define PARAM_ID_WIN_LEN    0x04u   /* 轨2：滑窗长（固定=100，拒改） */
 #define PARAM_ID_WIN_ANOM   0x05u   /* 轨2：窗内异常帧阈值 */
+#define PARAM_ID_VIB_TH     0x06u   /* A7-10: 振动 RMS 阈值覆盖（mg；0=自动基线，9 号寄存器） */
+#define PARAM_ID_FUSION_MODE 0x07u  /* A7-10: 融合模式（0 仅声学/1 互证/2 仅振动，10 号） */
+#define PARAM_ID_CMD        0x08u   /* A7-10: 命令（1=重建振动基线，12 号；读回恒 0） */
 
 /* ---- 参数取值范围（§1.4a，禁止自造） ---- */
 #define PARAM_TH_MIN_x100   100u    /* 1.0 */
@@ -47,6 +50,12 @@ extern "C" {
 #define PARAM_FRAME_MIN     1u
 #define PARAM_FRAME_MAX     100u
 #define PARAM_WIN_LEN_FIX   100u    /* 滑窗固定=100（位图容量耦合，拒改） */
+#define PARAM_VIB_TH_MIN    0u      /* 0=自动（按基线 μ+max(3σ,1μ)） */
+#define PARAM_VIB_TH_MAX    2000u   /* mg（与 FEAT-A7-10 一致） */
+#define PARAM_FUSION_MODE_MIN 0u
+#define PARAM_FUSION_MODE_MAX 2u
+#define PARAM_CMD_NONE      0u
+#define PARAM_CMD_REBASE    1u      /* 重建振动基线 */
 
 /* 生效回调（由调用方 freertos.c 定义并实现，本头文件仅声明；modbus_app.c 与 freertos.c 共用）。
  * 返回 true=本次应用成功；伪=范围校验失败（调用方据此计数越界拒绝）。
